@@ -67,11 +67,12 @@ PROFILE_REFRESH_DAYS = 7     # re-grade each wallet (and post its report) weekly
 WEEKLY_REPORT = 1            # 1 = post the weekly report card, 0 = don't
 
 # Which plays get posted to Discord (applies to every wallet):
-#   "green" - only 🟢 GREEN LIGHT plays (sizes where that wallet is proven
-#             to win) and 🟡 BIG PLAYs. Average plays, fades, sells skipped.
+#   "focus" - only 🎯 FOCUS plays (a wallet's proven best sport + size
+#             spots) and 🟡 BIG PLAYs. The strictest mode - recommended.
+#   "green" - also 🟢 GREEN LIGHT plays (any size the wallet wins at).
 #   "signals" - 🟢 GREEN LIGHT and 🔴 FADE plays
 #   "all"   - every play above the wallet's minimum
-ALERTS = "green"
+ALERTS = "focus"
 
 # 🟡 BIG PLAY: also post buys this many units or bigger when the wallet is
 # winning at that size but doesn't have enough plays yet for a green light.
@@ -116,13 +117,23 @@ SPORT_VETO_PLAYS = 5
 #   ROI - STREAK_Z / sqrt(plays) >= 0   (small samples need a much bigger ROI)
 # and the wallet's long-term ROI in that sport isn't worse than
 # STREAK_LONGTERM_FLOOR. Only used when the play isn't already 🟢 or 🟡.
-HOT_STREAK = 1
+HOT_STREAK = 0               # off: streaks went 21-39 (-18.5u) in testing
 STREAK_DAYS = 14
 STREAK_MIN_PLAYS = 10
 STREAK_MIN_ROI = 10
 STREAK_Z = 150
 STREAK_LONGTERM_FLOOR = -5
 STREAK_REFRESH_HOURS = 24
+
+# 🎯 FOCUS spots: a wallet's proven sport + size spots (e.g. "NFL 5u+").
+# A spot counts when it has FOCUS_MIN_PLAYS+ graded plays, ROI of at least
+# GREEN_LIGHT_MIN_ROI, and ROI - FOCUS_Z / sqrt(plays) >= 0.
+FOCUS_MIN_PLAYS = 15
+FOCUS_Z = 120
+
+# 🔵 WHALE MODEL picks must be focus plays that clear a higher bar:
+OFFICIAL_MIN_PLAYS = 20      # graded plays in that spot
+OFFICIAL_Z = 150             # ROI - OFFICIAL_Z / sqrt(plays) >= OFFICIAL_MIN_SAFE_ROI
 
 # Skip hedged plays: if a wallet buys BOTH sides of the same market within
 # this many hours, neither side is alerted. 0 = off.
@@ -693,6 +704,53 @@ def size_colour(units):
     return ORANGE
 
 
+def focus_spots(profile, cfg):
+    """
+    Every proven spot for this wallet: (sport or None, min units, label,
+    (wins, losses, roi), safe) where safe = roi - FOCUS_Z / sqrt(plays).
+    """
+    if not (profile or {}).get("unit"):
+        return []
+    scopes = [None] + (sorted((profile.get("sports") or {}).keys())
+                       if cfg.get("sport_grading") else [])
+    spots = []
+    for sport in scopes:
+        for low in (1, 3, 5):
+            label, stats = size_stats(profile, low, sport)
+            if not stats:
+                continue
+            wins, losses, roi = stats
+            n = wins + losses
+            if n < cfg["focus_min_plays"] or roi < cfg["green_roi"]:
+                continue
+            safe = roi - cfg["focus_z"] / math.sqrt(n)
+            if safe >= 0:
+                name = f"{sport} {label}" if sport else label
+                spots.append((sport, low, name, stats, round(safe, 1)))
+    return spots
+
+
+def match_focus(play, profile, cfg):
+    """The strongest focus spot this buy falls in, or None."""
+    unit = (profile or {}).get("unit")
+    if not unit or play.get("side") != "BUY":
+        return None
+    units, sport = play["usd"] / unit, sport_of(play)
+    best = None
+    for spot in focus_spots(profile, cfg):
+        s_sport, low = spot[0], spot[1]
+        if units < low or (s_sport and s_sport != sport):
+            continue
+        if not s_sport:
+            # All-sports spot: not if this play's sport is losing at this size.
+            _, sstats = size_stats(profile, units, sport)
+            if sstats and sum(sstats[:2]) >= SPORT_VETO_PLAYS and sstats[2] < 0:
+                continue
+        if not best or spot[4] > best[4]:
+            best = spot
+    return best
+
+
 def play_signal(play, profile, cfg, wallet=None):
     """'green', 'big', 'fade', 'watch' or None (sells never get a signal)."""
     if play.get("side") != "BUY":
@@ -700,6 +758,8 @@ def play_signal(play, profile, cfg, wallet=None):
     unit = (profile or {}).get("unit")
     if not unit:
         return "watch" if is_tracked(play, wallet) else None
+    if match_focus(play, profile, cfg):
+        return "focus"
     units = play["usd"] / unit
     _, stats = judge(profile, units, sport_of(play), cfg)
     signal = signal_for(stats, cfg["min_sample"], cfg["green_roi"], cfg["fade_roi"])
@@ -806,6 +866,9 @@ def build_alert(play, wallet, profile, cfg):
     if units is not None and side == "BUY":
         label, stats = judge(profile, units, sport_of(play), cfg)
         signal = signal_for(stats, cfg["min_sample"], cfg["green_roi"], cfg["fade_roi"])
+        spot = match_focus(play, profile, cfg)
+        if spot:
+            signal, label, stats = "focus", spot[2], spot[3]
         if signal is None and is_big_play(units, stats, cfg):
             signal = "big"
         hot = (hot_stats(profile, sport_of(play), cfg)
@@ -828,6 +891,8 @@ def build_alert(play, wallet, profile, cfg):
         header, colour = f"↩️ {name} sold{size_txt}", PURPLE
     elif signal == "green":
         header, colour = f"🟢 GREEN LIGHT · {name}{size_txt} play!", GREEN
+    elif signal == "focus":
+        header, colour = f"🎯 FOCUS · {name}{size_txt} play!", GREEN
     elif signal == "hot":
         header, colour = f"🔥 HOT STREAK · {name}{size_txt} play!", ORANGE
     elif signal == "watch":
@@ -1038,12 +1103,15 @@ def process_wallet(wallet, state, webhook_url, cfg):
 
     # Keep only the plays worth acting on (see ALERTS setting).
     found = len(plays)
-    if cfg["alerts"] == "green":
+    if cfg["alerts"] == "focus":
         plays = [p for p in plays
-                 if play_signal(p, profile, cfg, wallet) in ("green", "big", "hot", "watch")]
+                 if play_signal(p, profile, cfg, wallet) in ("focus", "big", "watch")]
+    elif cfg["alerts"] == "green":
+        plays = [p for p in plays
+                 if play_signal(p, profile, cfg, wallet) in ("focus", "green", "big", "hot", "watch")]
     elif cfg["alerts"] == "signals":
         plays = [p for p in plays
-                 if play_signal(p, profile, cfg, wallet) in ("green", "big", "hot", "watch", "fade")]
+                 if play_signal(p, profile, cfg, wallet) in ("focus", "green", "big", "hot", "watch", "fade")]
     filtered_out = found - len(plays)
 
     # Log why each skipped buy didn't make the cut (shows in the GitHub run log).
@@ -1061,6 +1129,9 @@ def process_wallet(wallet, state, webhook_url, cfg):
             why = f"price {price * 100:.0f}¢ above cap"
         elif not unit:
             why = "wallet has no graded history yet"
+        elif cfg["alerts"] == "focus" and not match_focus(p, profile, cfg):
+            spots = ", ".join(sp[2] for sp in focus_spots(profile, cfg)) or "none yet"
+            why = f"not a focus spot (this wallet's spots: {spots})"
         else:
             label, stats = judge(profile, p["usd"] / unit, sport_of(p), cfg)
             if not stats:
@@ -1128,7 +1199,7 @@ def process_wallet(wallet, state, webhook_url, cfg):
 def record_alert(state, key, wallet, play, profile, cfg):
     """Remember a posted 🟢 / 🟡 / 🔴 alert so it can be graded later."""
     signal = play_signal(play, profile, cfg, wallet)
-    if signal not in ("green", "big", "hot", "fade", "watch"):
+    if signal not in ("focus", "green", "big", "hot", "fade", "watch"):
         return
     unit = (profile or {}).get("unit")
     alerts = state.setdefault("_alerts", [])
@@ -1231,28 +1302,11 @@ def tally_line(label, alerts):
 
 
 def best_play_type(profile, cfg):
-    """
-    What to follow this wallet on: the sport + size (or all-sports size) with
-    the best ROI that has a proven edge, else a winning big-play size that's
-    still a small sample. Returns (text, roi) or None.
-    """
-    if not (profile or {}).get("unit"):
-        return None
-    scopes = [None] + (sorted((profile.get("sports") or {}).keys())
-                       if cfg.get("sport_grading") else [])
-    best = None
-    for sport in scopes:
-        for units in (1, 3, 5):
-            label, stats = size_stats(profile, units, sport)
-            if not stats:
-                continue
-            wins, losses, roi = stats
-            if wins + losses >= cfg["min_sample"] and roi >= cfg["green_roi"]:
-                name = f"{sport} {label}" if sport else label
-                if not best or roi > best[1]:
-                    best = (f"{name} plays ({wins}-{losses}, {roi:+.0f}%)", roi)
-    if best:
-        return best
+    """The wallet's strongest 🎯 focus spot, else a 🟡 big-play size. (text, roi)."""
+    spots = focus_spots(profile, cfg)
+    if spots:
+        sport, low, name, (wins, losses, roi), safe = max(spots, key=lambda sp: sp[4])
+        return (f"{name} plays ({wins}-{losses}, {roi:+.0f}%)", safe + 1000)
     for units in (3, 5):
         label, stats = size_stats(profile, units)
         if stats and is_big_play(units, stats, cfg):
@@ -1269,18 +1323,20 @@ def build_scorecard(state, wallets, cfg):
 
     lines = ["**Last 7 days**",
              tally_line("🔵 Whale Model", [a for a in recent if a["signal"] == "official"]),
+             tally_line("🎯 Focus plays", [a for a in recent if a["signal"] == "focus"]),
              tally_line("🟢 Green lights", [a for a in recent if a["signal"] == "green"]),
              tally_line("🟡 Big plays", [a for a in recent if a["signal"] == "big"]),
              tally_line("🔥 Hot streaks", [a for a in recent if a["signal"] == "hot"]),
              "",
              "**Since tracking began**",
              tally_line("🔵 Whale Model", [a for a in alerts if a["signal"] == "official"]),
+             tally_line("🎯 Focus plays", [a for a in alerts if a["signal"] == "focus"]),
              tally_line("🟢 Green lights", [a for a in alerts if a["signal"] == "green"]),
              tally_line("🟡 Big plays", [a for a in alerts if a["signal"] == "big"]),
              tally_line("🔥 Hot streaks", [a for a in alerts if a["signal"] == "hot"]),
              ]
     if any(a["signal"] == "watch" for a in alerts):      # only if track= is used
-        lines.insert(5, tally_line("👀 Tracking", [a for a in recent if a["signal"] == "watch"]))
+        lines.insert(6, tally_line("👀 Tracking", [a for a in recent if a["signal"] == "watch"]))
         lines.append(tally_line("👀 Tracking", [a for a in alerts if a["signal"] == "watch"]))
 
     # Wallet table: how each wallet's alerts have done (all-time).
@@ -1289,7 +1345,7 @@ def build_scorecard(state, wallets, cfg):
         key = state_key(w["address"])
         name = (w["label"] or short(w["address"]))[:15]
         mine = [a for a in alerts if a["wallet"] == key
-                and a["signal"] in ("green", "big", "hot", "watch")]
+                and a["signal"] in ("focus", "green", "big", "hot", "watch")]
         wins, losses, roi, units = tally(mine)
         rows.append((units if wins + losses else -999, name, wins, losses, roi, units))
     rows.sort(key=lambda r: r[0], reverse=True)
@@ -1299,7 +1355,7 @@ def build_scorecard(state, wallets, cfg):
             table.append(f"{name:<15} {f'{wins}-{losses}':<7} {roi:>+4.0f}%  {units:>+6.2f}u")
         else:
             table.append(f"{name:<15} -")
-    lines += ["", "**Wallets** (their 🟢/🟡/🔥 alerts)", "```", *table, "```"]
+    lines += ["", "**Wallets** (all their alerts)", "```", *table, "```"]
 
     # Focus list: each wallet's strongest play type, best first.
     focus = []
@@ -1360,9 +1416,10 @@ def pick_officials(state, cfg):
     """
     Choose this run's 🔵 picks from every wallet's new buys.
     A play qualifies if EITHER
-      * proven edge: a 2u+ bet at a size where the wallet's ROI, minus the
-        luck range, is still +5% or better, and the wallet isn't cold; OR
-      * consensus: 2+ of your wallets bought the same side within 24 hours.
+      * proven edge: a 2u+ 🎯 focus play in a spot with 20+ graded plays and
+        ROI - 150/sqrt(plays) >= +5%, from a wallet that isn't cold; OR
+      * consensus: 2+ of your wallets bought the same side within 24 hours,
+        each of them in one of its own 🎯 focus spots.
     Each market side becomes an official pick only once.
     """
     now = int(time.time())
@@ -1372,7 +1429,8 @@ def pick_officials(state, cfg):
         unit = (profile or {}).get("unit")
         recent.append({"wallet": key, "name": wallet["label"] or short(wallet["address"]),
                        "token": str(play.get("asset") or ""), "ts": int(play["timestamp"]),
-                       "units": round(play["usd"] / unit, 1) if unit else None})
+                       "units": round(play["usd"] / unit, 1) if unit else None,
+                       "focus": bool(match_focus(play, profile, cfg))})
     keep_after = now - 2 * cfg["consensus_hours"] * 3600
     state["_recent_buys"] = recent = [r for r in recent if r["ts"] >= keep_after]
     done = set(state.setdefault("_official_tokens", []))
@@ -1384,19 +1442,23 @@ def pick_officials(state, cfg):
             continue
         unit = (profile or {}).get("unit")
         units = play["usd"] / unit if unit else None
-        label, stats = (judge(profile, units, sport_of(play), cfg) if units
-                        else (None, None))
+        spot = match_focus(play, profile, cfg)
+        if not spot:
+            continue                    # 🔵 only ever comes from a focus play
+        label, stats = spot[2], spot[3]
 
         window = play["timestamp"] - cfg["consensus_hours"] * 3600
         others = {}
         for r in recent:
-            if r["token"] == token and r["wallet"] != key and r["ts"] >= window:
+            if (r["token"] == token and r["wallet"] != key and r["ts"] >= window
+                    and r.get("focus")):
                 others[r["wallet"]] = r
-        consensus = len(others) >= 1
+        consensus = len(others) >= 1    # 2+ wallets, each in a focus spot
 
-        sr = safe_roi(stats)
-        proven = (units is not None and units >= cfg["official_units"]
-                  and sr is not None and sr >= cfg["official_safe_roi"]
+        n = stats[0] + stats[1]
+        strict_safe = stats[2] - cfg["official_z"] / math.sqrt(n)
+        proven = (units >= cfg["official_units"] and n >= cfg["official_min_plays"]
+                  and strict_safe >= cfg["official_safe_roi"]
                   and not wallet_is_cold(state, key))
         if not (proven or consensus):
             continue
@@ -1561,6 +1623,10 @@ def main():
         "sport_grading": setting("SPORT_GRADING", SPORT_GRADING, int),
         "hedge_hours": setting("HEDGE_HOURS", HEDGE_HOURS, float),
         "hot_streak": setting("HOT_STREAK", HOT_STREAK, int),
+        "focus_min_plays": setting("FOCUS_MIN_PLAYS", FOCUS_MIN_PLAYS, int),
+        "focus_z": setting("FOCUS_Z", FOCUS_Z, float),
+        "official_min_plays": setting("OFFICIAL_MIN_PLAYS", OFFICIAL_MIN_PLAYS, int),
+        "official_z": setting("OFFICIAL_Z", OFFICIAL_Z, float),
         "streak_days": setting("STREAK_DAYS", STREAK_DAYS, float),
         "streak_min_plays": setting("STREAK_MIN_PLAYS", STREAK_MIN_PLAYS, int),
         "streak_min_roi": setting("STREAK_MIN_ROI", STREAK_MIN_ROI, float),
@@ -1573,8 +1639,8 @@ def main():
         "consensus_hours": setting("CONSENSUS_HOURS", CONSENSUS_HOURS, float),
     }
     official_url = setting("OFFICIAL_WEBHOOK_URL", OFFICIAL_WEBHOOK_URL) or webhook_url
-    if cfg["alerts"] not in ("green", "signals", "all"):
-        sys.exit("ERROR: ALERTS must be green, signals or all")
+    if cfg["alerts"] not in ("focus", "green", "signals", "all"):
+        sys.exit("ERROR: ALERTS must be focus, green, signals or all")
     if not webhook_url.startswith("https://"):
         sys.exit("ERROR: no Discord webhook. Set DISCORD_WEBHOOK_URL at the top "
                  "of tracker.py (local) or as a GitHub secret.")
