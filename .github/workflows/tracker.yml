@@ -45,9 +45,6 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           WALLETS: ${{ secrets.WALLETS }}
           OFFICIAL_WEBHOOK_URL: ${{ secrets.OFFICIAL_WEBHOOK_URL }}
-          # Private #whale-feed channel webhook - the Discord bot reads the
-          # whale bucket (whale_feed.json) from there for !whale commands.
-          WHALE_FEED_WEBHOOK_URL: ${{ secrets.WHALE_FEED_WEBHOOK_URL }}
           DEFAULT_MIN_TRADE_USD: ${{ vars.DEFAULT_MIN_TRADE_USD }}
         run: python tracker.py
 
@@ -58,6 +55,15 @@ jobs:
         env:
           STATE_PASSWORD: ${{ secrets.STATE_PASSWORD }}
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The whale bucket is saved ENCRYPTED too; your PC downloads and
+          # decrypts it quietly. Nothing is posted to Discord.
+          if [ -f whale_feed.json ] && [ -n "$STATE_PASSWORD" ]; then
+            openssl enc -aes-256-cbc -salt -pbkdf2 -in whale_feed.json -out whale_feed.json.enc -pass env:STATE_PASSWORD
+            git add whale_feed.json.enc
+          fi
+          rm -f whale_feed.json
           if [ ! -f state.json ] || [ -z "$STATE_PASSWORD" ]; then exit 0; fi
           openssl enc -aes-256-cbc -salt -pbkdf2 -in state.json -out state.json.enc -pass env:STATE_PASSWORD
           rm -f state.json
