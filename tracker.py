@@ -1726,7 +1726,7 @@ def post_file(webhook_url, filename, data, content=""):
         f'Content-Type: application/json\r\n\r\n'.encode()
         + json.dumps({"content": content, "username": "Whale Feed"}).encode() + b"\r\n",
         f'--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; '
-        f'filename="{filename}"\r\nContent-Type: application/json\r\n\r\n'.encode()
+        f'filename="{filename}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
         + data + b"\r\n",
         f"--{boundary}--\r\n".encode(),
     ]
@@ -1787,7 +1787,7 @@ def publish_feed(state, wallets, cfg):
     if not url or not due:
         return
     try:
-        new_id = post_file(url, "whale_feed.json", data)      # file only: no text, nothing to read
+        new_id = post_file(url, "whale_feed.dat", data)      # file only: no text, nothing to read
         delete_message(url, meta.get("feed_msg"))             # keep ONE message in the channel
         meta["feed_msg"] = new_id
         meta["feed_digest"], meta["feed_at"] = digest, int(time.time())
