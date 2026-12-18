@@ -54,13 +54,14 @@ jobs:
         if: always()
         env:
           STATE_PASSWORD: ${{ secrets.STATE_PASSWORD }}
+          WHALE_FEED_PASSWORD: ${{ secrets.WHALE_FEED_PASSWORD }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # The whale bucket is saved ENCRYPTED too; your PC downloads and
           # decrypts it quietly. Nothing is posted to Discord.
-          if [ -f whale_feed.json ] && [ -n "$STATE_PASSWORD" ]; then
-            openssl enc -aes-256-cbc -salt -pbkdf2 -in whale_feed.json -out whale_feed.json.enc -pass env:STATE_PASSWORD
+          if [ -f whale_feed.json ] && [ -n "$WHALE_FEED_PASSWORD" ]; then
+            openssl enc -aes-256-cbc -salt -pbkdf2 -in whale_feed.json -out whale_feed.json.enc -pass env:WHALE_FEED_PASSWORD
             git add whale_feed.json.enc
           fi
           rm -f whale_feed.json
