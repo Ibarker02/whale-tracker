@@ -100,11 +100,13 @@ COLD_AFTER = 10              # wallet's graded alerts needed before "cold" check
 BUCKET = 1
 BUCKET_STACK_WEIGHT = 0.5
 AZ_UTC_OFFSET = -7           # Arizona time (no daylight saving)
-# The bucket is shared with your Discord bot as a whale_feed.json file posted
-# to a private channel. On GitHub use the WHALE_FEED_WEBHOOK_URL secret.
-WHALE_FEED_WEBHOOK_URL = ""
-FEED_REPOST_MINUTES = 60     # re-post even when unchanged, so "updated" stays fresh
+# The bucket is saved as whale_feed.json for your bot. Nothing is ever sent
+# to Discord by the tracker (see publish_feed).
 FEED_TOP_PICKS = 25
+# A pick only counts as a PLAY (shown by !whale picks) when its strength score
+# reaches PLAY_MIN. A lone sharp in a proven spot clears it; a lone stack-only
+# wallet does not. Grades: A >= 3.0, B >= 2.2, C >= PLAY_MIN.
+PLAY_MIN = 1.6
 
 # --- Alert scorecard ---
 # Every 🟢 / 🟡 alert is remembered and graded once its market settles, as if
@@ -1653,24 +1655,6 @@ def build_feed(state, wallets, cfg):
     bucket = state.get("_bucket") or {"day": az_day(time.time()), "sides": {}}
     sides = bucket["sides"]
     against = bucket_conflicts(sides)
-    picks = []
-    for token, side in sides.items():
-        ws = sorted(side["wallets"].values(), key=lambda w: -w["weight"])
-        usd = sum(w["usd"] for w in ws)
-        price = (sum(w["price"] * w["usd"] for w in ws) / usd) if usd else 0
-        score = sum(w["weight"] for w in ws) + 0.05 * min(sum(w["units"] or 0 for w in ws), 20)
-        picks.append({
-            "market": side["title"], "side": side["outcome"], "sport": side["sport"],
-            "url": f"https://polymarket.com/event/{side['slug']}" if side["slug"] else "",
-            "price_cents": round(price * 100), "odds": american_odds(price),
-            "aligned": len(ws), "edge_wallets": sum(1 for w in ws if w["kind"] in ("edge", "big")),
-            "against": against.get(token, 0), "score": round(score, 2),
-            "first_bet_utc": datetime.fromtimestamp(side["first_ts"], tz=timezone.utc).isoformat(),
-            "wallets": [{"name": w["name"], "units": w["units"], "kind": w["kind"],
-                         "why": w["why"]} for w in ws],
-        })
-    picks.sort(key=lambda p: (p["aligned"], p["score"]), reverse=True)
-
     graded = [a for a in state.get("_alerts", []) if a.get("signal") == "bucket" and a["result"]]
 
     def rec(rows):
@@ -1678,6 +1662,55 @@ def build_feed(state, wallets, cfg):
         return {"w": w, "l": l, "roi_pct": round(roi, 1), "units": round(units, 2)}
 
     tiers = {t: rec([a for a in graded if tier_of(a) == t]) for t in ("1", "2", "3+")}
+    wallet_rec = {}
+    for wallet in wallets:
+        key = state_key(wallet["address"])
+        wallet_rec[key] = rec([a for a in graded if key in a.get("wallets", [])])
+
+    def wallet_mult(key):
+        """Scale a wallet's weight by how its own bucket picks have really done (needs 8+ graded)."""
+        r = wallet_rec.get(key) or {}
+        if r.get("w", 0) + r.get("l", 0) < 8:
+            return 1.0
+        return min(1.4, max(0.6, 1 + r["roi_pct"] / 200))
+
+    def tier_mult(n):
+        r = tiers.get("3+" if n >= 3 else str(n)) or {}
+        if r.get("w", 0) + r.get("l", 0) < 15:
+            return 1.0
+        return 1.15 if r["roi_pct"] > 0 else 0.85 if r["roi_pct"] < -10 else 1.0
+
+    picks = []
+    for token, side in sides.items():
+        items = sorted(side["wallets"].items(), key=lambda kv: -kv[1]["weight"])
+        ws = [w for _, w in items]
+        usd = sum(w["usd"] for w in ws)
+        price = (sum(w["price"] * w["usd"] for w in ws) / usd) if usd else 0
+        n, opp = len(ws), against.get(token, 0)
+        score = sum(w["weight"] * wallet_mult(k) for k, w in items)
+        score += 0.05 * min(sum(w["units"] or 0 for w in ws), 20)
+        score *= tier_mult(n)
+        score *= n / (n + opp)                      # the other side's whales count against it
+        if price >= 0.85:                           # tiny payout for the risk
+            score *= 0.7
+        score = round(score, 2)
+        grade = ("A" if score >= 3.0 else "B" if score >= 2.2
+                 else "C" if score >= cfg["play_min"] else "")
+        picks.append({
+            "market": side["title"], "side": side["outcome"], "sport": side["sport"],
+            "url": f"https://polymarket.com/event/{side['slug']}" if side["slug"] else "",
+            "price_cents": round(price * 100), "odds": american_odds(price),
+            "aligned": n, "edge_wallets": sum(1 for w in ws if w["kind"] in ("edge", "big")),
+            "against": opp, "score": score, "grade": grade,
+            "first_bet_utc": datetime.fromtimestamp(side["first_ts"], tz=timezone.utc).isoformat(),
+            "wallets": [{"name": w["name"], "units": w["units"], "kind": w["kind"],
+                         "why": w["why"],
+                         "rec": (f"{wallet_rec[k]['w']}-{wallet_rec[k]['l']}"
+                                 if k in wallet_rec and wallet_rec[k]["w"] + wallet_rec[k]["l"] >= 3
+                                 else "")} for k, w in items],
+        })
+    picks.sort(key=lambda p: (p["score"], p["aligned"]), reverse=True)
+
     tiers["conflict"] = rec([a for a in graded if a.get("against")])
     tiers["2+ edge"] = rec([a for a in graded if a.get("edge", 0) >= 2])
 
@@ -1710,6 +1743,7 @@ def build_feed(state, wallets, cfg):
         "version": 1,
         "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "day": bucket["day"],
+        "play_min": cfg["play_min"],
         "picks": picks[:cfg["feed_top"]],
         "tiers": tiers,
         "wallet_summary": summary,
@@ -1718,82 +1752,15 @@ def build_feed(state, wallets, cfg):
     }
 
 
-def post_file(webhook_url, filename, data, content=""):
-    """Upload one file to a Discord webhook (multipart form). Returns the new message id."""
-    boundary = "----whalefeed" + hashlib.sha256(data).hexdigest()[:16]
-    parts = [
-        f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
-        f'Content-Type: application/json\r\n\r\n'.encode()
-        + json.dumps({"content": content, "username": "Whale Feed"}).encode() + b"\r\n",
-        f'--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; '
-        f'filename="{filename}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
-        + data + b"\r\n",
-        f"--{boundary}--\r\n".encode(),
-    ]
-    body = b"".join(parts)
-    url = webhook_url + ("&" if "?" in webhook_url else "?") + "wait=true"   # wait=true -> Discord returns the message id
-    error = "unknown error"
-    for attempt in range(4):
-        req = urllib.request.Request(url, data=body, headers={
-            "User-Agent": USER_AGENT,
-            "Content-Type": f"multipart/form-data; boundary={boundary}"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                try:
-                    return str(json.loads(resp.read().decode("utf-8", "replace")).get("id") or "")
-                except ValueError:
-                    return ""
-        except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", "replace")
-            error = f"HTTP {exc.code}: {text[:200]}"
-            if exc.code == 429:
-                time.sleep(min(retry_after_seconds(exc, text), 60))
-                continue
-            if exc.code < 500:
-                break
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            error = f"network error: {exc}"
-        time.sleep(2 ** attempt)
-    raise RuntimeError(error)
-
-
-def delete_message(webhook_url, message_id):
-    """Remove an earlier feed post so the feed channel only ever holds the newest one."""
-    if not message_id:
-        return
-    req = urllib.request.Request(f"{webhook_url}/messages/{message_id}", method="DELETE",
-                                 headers={"User-Agent": USER_AGENT})
-    try:
-        urllib.request.urlopen(req, timeout=20).close()
-    except (urllib.error.URLError, TimeoutError, OSError):
-        pass                                  # already gone / best effort
-
-
 def publish_feed(state, wallets, cfg):
-    """Write whale_feed.json and post it to the feed channel when it changes."""
+    """Write whale_feed.json next to the tracker. Nothing is sent to Discord:
+    the GitHub workflow encrypts the file and your PC copies it down quietly."""
     feed = build_feed(state, wallets, cfg)
-    stable = json.dumps({k: v for k, v in feed.items() if k != "updated_at_utc"},
-                        sort_keys=True)
-    digest = hashlib.sha256(stable.encode()).hexdigest()[:16]
-    data = json.dumps(feed, indent=1).encode()
     try:
-        (BASE_DIR / "whale_feed.json").write_bytes(data)
-    except OSError:
-        pass
-    meta = state.setdefault("_meta", {})
-    url = cfg.get("feed_url")
-    due = (digest != meta.get("feed_digest")
-           or time.time() - meta.get("feed_at", 0) >= cfg["feed_repost"] * 60)
-    if not url or not due:
-        return
-    try:
-        new_id = post_file(url, "whale_feed.dat", data)      # file only: no text, nothing to read
-        delete_message(url, meta.get("feed_msg"))             # keep ONE message in the channel
-        meta["feed_msg"] = new_id
-        meta["feed_digest"], meta["feed_at"] = digest, int(time.time())
-        print("Whale feed updated.")
-    except RuntimeError as exc:
-        print(f"Whale feed failed to post - {exc}")
+        (BASE_DIR / "whale_feed.json").write_bytes(json.dumps(feed, indent=1).encode())
+        print("Whale bucket saved.")
+    except OSError as exc:
+        print(f"Could not write whale_feed.json - {exc}")
 
 
 def send_preview(webhook_url, cfg):
@@ -1905,9 +1872,8 @@ def main():
         "official_z": setting("OFFICIAL_Z", OFFICIAL_Z, float),
         "bucket": setting("BUCKET", BUCKET, int),
         "bucket_stack_weight": setting("BUCKET_STACK_WEIGHT", BUCKET_STACK_WEIGHT, float),
-        "feed_url": setting("WHALE_FEED_WEBHOOK_URL", WHALE_FEED_WEBHOOK_URL),
-        "feed_repost": setting("FEED_REPOST_MINUTES", FEED_REPOST_MINUTES, float),
         "feed_top": setting("FEED_TOP_PICKS", FEED_TOP_PICKS, int),
+        "play_min": setting("PLAY_MIN", PLAY_MIN, float),
         "streak_days": setting("STREAK_DAYS", STREAK_DAYS, float),
         "streak_min_plays": setting("STREAK_MIN_PLAYS", STREAK_MIN_PLAYS, int),
         "streak_min_roi": setting("STREAK_MIN_ROI", STREAK_MIN_ROI, float),
