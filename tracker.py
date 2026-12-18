@@ -1719,7 +1719,7 @@ def build_feed(state, wallets, cfg):
 
 
 def post_file(webhook_url, filename, data, content=""):
-    """Upload one file to a Discord webhook (multipart form)."""
+    """Upload one file to a Discord webhook (multipart form). Returns the new message id."""
     boundary = "----whalefeed" + hashlib.sha256(data).hexdigest()[:16]
     parts = [
         f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
@@ -1731,14 +1731,18 @@ def post_file(webhook_url, filename, data, content=""):
         f"--{boundary}--\r\n".encode(),
     ]
     body = b"".join(parts)
+    url = webhook_url + ("&" if "?" in webhook_url else "?") + "wait=true"   # wait=true -> Discord returns the message id
     error = "unknown error"
     for attempt in range(4):
-        req = urllib.request.Request(webhook_url, data=body, headers={
+        req = urllib.request.Request(url, data=body, headers={
             "User-Agent": USER_AGENT,
             "Content-Type": f"multipart/form-data; boundary={boundary}"})
         try:
-            with urllib.request.urlopen(req, timeout=30):
-                return
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                try:
+                    return str(json.loads(resp.read().decode("utf-8", "replace")).get("id") or "")
+                except ValueError:
+                    return ""
         except urllib.error.HTTPError as exc:
             text = exc.read().decode("utf-8", "replace")
             error = f"HTTP {exc.code}: {text[:200]}"
@@ -1753,28 +1757,16 @@ def post_file(webhook_url, filename, data, content=""):
     raise RuntimeError(error)
 
 
-def feed_text(feed, top=8):
-    """The feed as clean readable text (what shows in the feed channel)."""
-    lines = [f"**WHALE BUCKET - {feed['day']}**  ({len(feed['picks'])} picks)", ""]
-    for i, p in enumerate(feed["picks"][:top], start=1):
-        tags = f"[{p['aligned']} WHALE{'S' if p['aligned'] != 1 else ''}]"
-        if p.get("edge_wallets"):
-            tags += f" [{p['edge_wallets']} IN EDGE]"
-        if p.get("against"):
-            tags += f" [CONFLICT {p['aligned']} vs {p['against']}]"
-        odds = f" ({p['odds']})" if p.get("odds") else ""
-        lines.append(f"**{i}. {tags} {p.get('sport', '')} | {p['side']} @ {p['price_cents']}c{odds}**")
-        who = " / ".join(f"{w['name']} {w['units']}u" for w in p["wallets"])
-        lines.append(f"   {who}")
-        lines.append(f"   {p['market']}")
-        lines.append("")
-    t = feed.get("tiers", {})
-    def rec(r):
-        return f"{r['w']}-{r['l']} {r['units']:+.2f}u" if r and r["w"] + r["l"] else "no results"
-    lines.append(f"Record: 1 whale {rec(t.get('1'))} | 2 whales {rec(t.get('2'))} | "
-                 f"3+ whales {rec(t.get('3+'))}")
-    out = "\n".join(lines)
-    return out if len(out) <= 1900 else out[:1890] + "\n...(more in !whale picks)"
+def delete_message(webhook_url, message_id):
+    """Remove an earlier feed post so the feed channel only ever holds the newest one."""
+    if not message_id:
+        return
+    req = urllib.request.Request(f"{webhook_url}/messages/{message_id}", method="DELETE",
+                                 headers={"User-Agent": USER_AGENT})
+    try:
+        urllib.request.urlopen(req, timeout=20).close()
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass                                  # already gone / best effort
 
 
 def publish_feed(state, wallets, cfg):
@@ -1795,8 +1787,9 @@ def publish_feed(state, wallets, cfg):
     if not url or not due:
         return
     try:
-        post_file(url, "whale_feed.json", data,
-                  content=feed_text(feed))
+        new_id = post_file(url, "whale_feed.json", data)      # file only: no text, nothing to read
+        delete_message(url, meta.get("feed_msg"))             # keep ONE message in the channel
+        meta["feed_msg"] = new_id
         meta["feed_digest"], meta["feed_at"] = digest, int(time.time())
         print("Whale feed updated.")
     except RuntimeError as exc:
