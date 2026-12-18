@@ -69,5 +69,12 @@ jobs:
             echo "State unchanged - nothing to save."
           else
             git commit -m "Update encrypted tracker state"
-            git push
+            # GitHub sometimes times out or another run pushed first: retry
+            for i in 1 2 3 4; do
+              if timeout 60 git push; then exit 0; fi
+              echo "Push failed (try $i) - pulling and retrying..."
+              sleep $((i * 5))
+              timeout 60 git pull --rebase -X theirs || true
+            done
+            echo "Could not push state this run - the next run will retry."
           fi
