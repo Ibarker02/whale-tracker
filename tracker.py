@@ -1753,6 +1753,30 @@ def post_file(webhook_url, filename, data, content=""):
     raise RuntimeError(error)
 
 
+def feed_text(feed, top=8):
+    """The feed as clean readable text (what shows in the feed channel)."""
+    lines = [f"**WHALE BUCKET - {feed['day']}**  ({len(feed['picks'])} picks)", ""]
+    for i, p in enumerate(feed["picks"][:top], start=1):
+        tags = f"[{p['aligned']} WHALE{'S' if p['aligned'] != 1 else ''}]"
+        if p.get("edge_wallets"):
+            tags += f" [{p['edge_wallets']} IN EDGE]"
+        if p.get("against"):
+            tags += f" [CONFLICT {p['aligned']} vs {p['against']}]"
+        odds = f" ({p['odds']})" if p.get("odds") else ""
+        lines.append(f"**{i}. {tags} {p.get('sport', '')} | {p['side']} @ {p['price_cents']}c{odds}**")
+        who = " / ".join(f"{w['name']} {w['units']}u" for w in p["wallets"])
+        lines.append(f"   {who}")
+        lines.append(f"   {p['market']}")
+        lines.append("")
+    t = feed.get("tiers", {})
+    def rec(r):
+        return f"{r['w']}-{r['l']} {r['units']:+.2f}u" if r and r["w"] + r["l"] else "no results"
+    lines.append(f"Record: 1 whale {rec(t.get('1'))} | 2 whales {rec(t.get('2'))} | "
+                 f"3+ whales {rec(t.get('3+'))}")
+    out = "\n".join(lines)
+    return out if len(out) <= 1900 else out[:1890] + "\n...(more in !whale picks)"
+
+
 def publish_feed(state, wallets, cfg):
     """Write whale_feed.json and post it to the feed channel when it changes."""
     feed = build_feed(state, wallets, cfg)
@@ -1772,7 +1796,7 @@ def publish_feed(state, wallets, cfg):
         return
     try:
         post_file(url, "whale_feed.json", data,
-                  content=f"whale feed {feed['day']} - {len(feed['picks'])} picks")
+                  content=feed_text(feed))
         meta["feed_digest"], meta["feed_at"] = digest, int(time.time())
         print("Whale feed updated.")
     except RuntimeError as exc:
