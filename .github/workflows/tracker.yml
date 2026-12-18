@@ -45,6 +45,9 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           WALLETS: ${{ secrets.WALLETS }}
           OFFICIAL_WEBHOOK_URL: ${{ secrets.OFFICIAL_WEBHOOK_URL }}
+          # Private #whale-feed channel webhook - the Discord bot reads the
+          # whale bucket (whale_feed.json) from there for !whale commands.
+          WHALE_FEED_WEBHOOK_URL: ${{ secrets.WHALE_FEED_WEBHOOK_URL }}
           DEFAULT_MIN_TRADE_USD: ${{ vars.DEFAULT_MIN_TRADE_USD }}
         run: python tracker.py
 
@@ -66,5 +69,12 @@ jobs:
             echo "State unchanged - nothing to save."
           else
             git commit -m "Update encrypted tracker state"
-            git push
+            # GitHub sometimes times out or another run pushed first: retry
+            for i in 1 2 3 4; do
+              if timeout 60 git push; then exit 0; fi
+              echo "Push failed (try $i) - pulling and retrying..."
+              sleep $((i * 5))
+              timeout 60 git pull --rebase -X theirs || true
+            done
+            echo "Could not push state this run - the next run will retry."
           fi
