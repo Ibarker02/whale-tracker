@@ -90,6 +90,22 @@ OFFICIAL_MIN_UNITS = 2       # only the wallet's bigger bets (this many units+)
 CONSENSUS_HOURS = 24         # 2+ wallets on the same side within this = pick
 COLD_AFTER = 10              # wallet's graded alerts needed before "cold" check
 
+# --- Whale bucket (for the Discord bot's !whale commands) ---
+# Every buy from every tracked wallet goes into a daily "bucket" (resets at
+# midnight Arizona time), grouped by game + side. Bets inside a wallet's
+# proven 🎯 spot count most, 🟡 big plays next, all other bets a little
+# (BUCKET_STACK_WEIGHT) - so "stacking" wallets still add up. Sides where
+# your wallets are on BOTH sides are tagged as conflicts. Every bucket side
+# is graded by how many wallets were on it (1, 2, 3+).
+BUCKET = 1
+BUCKET_STACK_WEIGHT = 0.5
+AZ_UTC_OFFSET = -7           # Arizona time (no daylight saving)
+# The bucket is shared with your Discord bot as a whale_feed.json file posted
+# to a private channel. On GitHub use the WHALE_FEED_WEBHOOK_URL secret.
+WHALE_FEED_WEBHOOK_URL = ""
+FEED_REPOST_MINUTES = 60     # re-post even when unchanged, so "updated" stays fresh
+FEED_TOP_PICKS = 25
+
 # --- Alert scorecard ---
 # Every 🟢 / 🟡 alert is remembered and graded once its market settles, as if
 # you bet 1u on it at the alert price. A scorecard posts every SCORECARD_DAYS.
@@ -259,7 +275,7 @@ def parse_wallets(text, default_min):
         seen.add(address)
 
         wallet = {"address": address, "min_usd": default_min,
-                  "label": "", "unit_override": None, "track_usd": None}
+                  "label": "", "unit_override": None, "track_usd": None, "role": ""}
         for part in parts[1:]:
             try:
                 if "=" in part:
@@ -271,6 +287,8 @@ def parse_wallets(text, default_min):
                         wallet["unit_override"] = to_number(value)
                     elif key == "track":
                         wallet["track_usd"] = to_number(value)
+                    elif key == "role":
+                        wallet["role"] = value.lower()
                     elif key in ("name", "label"):
                         wallet["label"] = value
                     else:
@@ -1101,6 +1119,10 @@ def process_wallet(wallet, state, webhook_url, cfg):
         if p.get("side") == "BUY":
             cfg.setdefault("_candidates", []).append((p, wallet, profile, key))
 
+    # role=stack wallets only feed the whale bucket - never alert on their own.
+    if wallet.get("role") == "stack":
+        plays = [p for p in plays if p.get("side") != "BUY"]
+
     # Keep only the plays worth acting on (see ALERTS setting).
     found = len(plays)
     if cfg["alerts"] == "focus":
@@ -1123,6 +1145,8 @@ def process_wallet(wallet, state, webhook_url, cfg):
         price = num(p.get("price"))
         if id(p) in hedged:
             why = "HEDGED - wallet bought both sides of this market"
+        elif wallet.get("role") == "stack":
+            why = "stack-only wallet (counts in the whale bucket only)"
         elif p["usd"] < wallet["min_usd"]:
             why = f"under min ${wallet['min_usd']:,.0f}"
         elif price > cfg["max_price"]:
@@ -1216,7 +1240,7 @@ def record_alert(state, key, wallet, play, profile, cfg):
         "result": None,                     # "W" / "L" once settled
         "pnl": None,                        # units won/lost on a 1u bet
     })
-    del alerts[:-1000]                      # keep the file small
+    del alerts[:-3000]                      # keep the file small
 
 
 def settle_price(position):
@@ -1520,6 +1544,241 @@ def record_official(state, pick):
     })
 
 
+# ---------------------------------------------------------------------------
+# Whale bucket: every tracked wallet's bets today, grouped by game + side
+# ---------------------------------------------------------------------------
+
+def az_day(ts):
+    """Calendar day in Arizona time, e.g. '2026-12-18'."""
+    return time.strftime("%Y-%m-%d", time.gmtime(ts + AZ_UTC_OFFSET * 3600))
+
+
+def update_bucket(state, cfg):
+    """Add this run's buys (from every wallet) to today's bucket."""
+    now = time.time()
+    today = az_day(now)
+    bucket = state.get("_bucket")
+    if not bucket or bucket.get("day") != today:
+        bucket = state["_bucket"] = {"day": today, "sides": {}}
+    sides = bucket["sides"]
+    for play, wallet, profile, key in cfg.get("_candidates", []):
+        token = str(play.get("asset") or "")
+        if not token or play["timestamp"] < now - 36 * 3600:
+            continue
+        unit = (profile or {}).get("unit")
+        units = play["usd"] / unit if unit else None
+        spot = match_focus(play, profile, cfg)
+        label, stats = (judge(profile, units, sport_of(play), cfg) if units
+                        else (None, None))
+        if spot:
+            kind, why = "edge", spot[2]
+            weight = 1 + min(max(spot[4], 0), 30) / 30          # 1.0 - 2.0
+        elif units and is_big_play(units, stats, cfg):
+            kind, why, weight = "big", f"big play {label}", 1.0
+        else:
+            kind, why, weight = "stack", "", cfg["bucket_stack_weight"]
+        side = sides.setdefault(token, {
+            "cond": play.get("condition") or "",
+            "title": (play.get("title") or "")[:120],
+            "outcome": str(play.get("outcome") or ""),
+            "sport": sport_of(play),
+            "slug": play.get("eventSlug") or play.get("slug") or "",
+            "first_ts": int(play["timestamp"]),
+            "wallets": {},
+        })
+        w = side["wallets"].get(key)
+        if w:                                   # same wallet adding more
+            w["usd"] = round(w["usd"] + play["usd"], 2)
+            w["units"] = round(w["usd"] / unit, 1) if unit else None
+            if weight > w["weight"]:
+                w.update(kind=kind, why=why, weight=round(weight, 2))
+        else:
+            side["wallets"][key] = {
+                "name": wallet["label"] or short(wallet["address"]),
+                "usd": round(play["usd"], 2),
+                "units": round(units, 1) if units else None,
+                "price": round(num(play.get("price")), 4),
+                "kind": kind, "why": why, "weight": round(weight, 2),
+                "ts": int(play["timestamp"]),
+            }
+    record_bucket(state)
+
+
+def bucket_conflicts(sides):
+    """{token: number of OTHER wallets on the other side(s) of that game}."""
+    by_cond = {}
+    for token, side in sides.items():
+        if side.get("cond"):
+            by_cond.setdefault(side["cond"], []).append(token)
+    against = {}
+    for tokens in by_cond.values():
+        for t in tokens:
+            against[t] = sum(len(sides[o]["wallets"]) for o in tokens if o != t)
+    return against
+
+
+def record_bucket(state):
+    """Keep one gradeable record per bucket side (updated as wallets join)."""
+    sides = state["_bucket"]["sides"]
+    against = bucket_conflicts(sides)
+    alerts = state.setdefault("_alerts", [])
+    existing = {a["token"]: a for a in alerts
+                if a.get("signal") == "bucket" and a.get("day") == state["_bucket"]["day"]}
+    for token, side in sides.items():
+        ws = side["wallets"]
+        first_key = min(ws, key=lambda k: ws[k]["ts"])
+        rec = existing.get(token)
+        if rec is None:
+            rec = {"wallet": first_key, "name": ws[first_key]["name"], "signal": "bucket",
+                   "token": token, "outcome": side["outcome"], "title": side["title"],
+                   "price": ws[first_key]["price"], "units": ws[first_key]["units"],
+                   "ts": side["first_ts"], "day": state["_bucket"]["day"],
+                   "result": None, "pnl": None}
+            alerts.append(rec)
+        rec["wallets"] = sorted(ws)
+        rec["names"] = sorted(w["name"] for w in ws.values())
+        rec["aligned"] = len(ws)
+        rec["edge"] = sum(1 for w in ws.values() if w["kind"] in ("edge", "big"))
+        rec["against"] = against.get(token, 0)
+    del alerts[:-3000]
+
+
+def tier_of(a):
+    n = a.get("aligned", 1)
+    return "3+" if n >= 3 else str(n)
+
+
+def build_feed(state, wallets, cfg):
+    """The data the Discord bot shows. Nicknames only - never addresses."""
+    bucket = state.get("_bucket") or {"day": az_day(time.time()), "sides": {}}
+    sides = bucket["sides"]
+    against = bucket_conflicts(sides)
+    picks = []
+    for token, side in sides.items():
+        ws = sorted(side["wallets"].values(), key=lambda w: -w["weight"])
+        usd = sum(w["usd"] for w in ws)
+        price = (sum(w["price"] * w["usd"] for w in ws) / usd) if usd else 0
+        score = sum(w["weight"] for w in ws) + 0.05 * min(sum(w["units"] or 0 for w in ws), 20)
+        picks.append({
+            "market": side["title"], "side": side["outcome"], "sport": side["sport"],
+            "url": f"https://polymarket.com/event/{side['slug']}" if side["slug"] else "",
+            "price_cents": round(price * 100), "odds": american_odds(price),
+            "aligned": len(ws), "edge_wallets": sum(1 for w in ws if w["kind"] in ("edge", "big")),
+            "against": against.get(token, 0), "score": round(score, 2),
+            "first_bet_utc": datetime.fromtimestamp(side["first_ts"], tz=timezone.utc).isoformat(),
+            "wallets": [{"name": w["name"], "units": w["units"], "kind": w["kind"],
+                         "why": w["why"]} for w in ws],
+        })
+    picks.sort(key=lambda p: (p["aligned"], p["score"]), reverse=True)
+
+    graded = [a for a in state.get("_alerts", []) if a.get("signal") == "bucket" and a["result"]]
+
+    def rec(rows):
+        w, l, roi, units = tally(rows)
+        return {"w": w, "l": l, "roi_pct": round(roi, 1), "units": round(units, 2)}
+
+    tiers = {t: rec([a for a in graded if tier_of(a) == t]) for t in ("1", "2", "3+")}
+    tiers["conflict"] = rec([a for a in graded if a.get("against")])
+    tiers["2+ edge"] = rec([a for a in graded if a.get("edge", 0) >= 2])
+
+    summary = []
+    for wallet in wallets:
+        key = state_key(wallet["address"])
+        mine = [a for a in graded if key in a.get("wallets", [])]
+        r = rec(mine)
+        spots = [sp[2] for sp in focus_spots((state.get(key) or {}).get("profile"), cfg)]
+        today_n = sum(1 for side in sides.values() if key in side["wallets"])
+        status = ("HOT" if r["units"] > 2 and r["w"] + r["l"] >= 5 else
+                  "COLD" if r["units"] < -3 and r["w"] + r["l"] >= 5 else "")
+        summary.append({"wallet": wallet["label"] or short(wallet["address"]),
+                        "role": wallet.get("role") or "sharp", "spots": spots,
+                        "plays": r["w"] + r["l"], "record": f"{r['w']}-{r['l']}",
+                        "roi_pct": r["roi_pct"], "units": r["units"],
+                        "today": today_n, "status": status})
+    summary.sort(key=lambda x: x["units"], reverse=True)
+
+    pairs = {}
+    for a in graded:
+        names = a.get("names") or []
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                pairs.setdefault(f"{names[i]} + {names[j]}", []).append(a)
+    combos = [dict(rec(rows), combo=c) for c, rows in pairs.items() if len(rows) >= 3]
+    combos.sort(key=lambda x: x["units"], reverse=True)
+
+    return {
+        "version": 1,
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "day": bucket["day"],
+        "picks": picks[:cfg["feed_top"]],
+        "tiers": tiers,
+        "wallet_summary": summary,
+        "combos": combos[:10],
+        "wallets_tracked": len(wallets),
+    }
+
+
+def post_file(webhook_url, filename, data, content=""):
+    """Upload one file to a Discord webhook (multipart form)."""
+    boundary = "----whalefeed" + hashlib.sha256(data).hexdigest()[:16]
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+        f'Content-Type: application/json\r\n\r\n'.encode()
+        + json.dumps({"content": content, "username": "Whale Feed"}).encode() + b"\r\n",
+        f'--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; '
+        f'filename="{filename}"\r\nContent-Type: application/json\r\n\r\n'.encode()
+        + data + b"\r\n",
+        f"--{boundary}--\r\n".encode(),
+    ]
+    body = b"".join(parts)
+    error = "unknown error"
+    for attempt in range(4):
+        req = urllib.request.Request(webhook_url, data=body, headers={
+            "User-Agent": USER_AGENT,
+            "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=30):
+                return
+        except urllib.error.HTTPError as exc:
+            text = exc.read().decode("utf-8", "replace")
+            error = f"HTTP {exc.code}: {text[:200]}"
+            if exc.code == 429:
+                time.sleep(min(retry_after_seconds(exc, text), 60))
+                continue
+            if exc.code < 500:
+                break
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            error = f"network error: {exc}"
+        time.sleep(2 ** attempt)
+    raise RuntimeError(error)
+
+
+def publish_feed(state, wallets, cfg):
+    """Write whale_feed.json and post it to the feed channel when it changes."""
+    feed = build_feed(state, wallets, cfg)
+    stable = json.dumps({k: v for k, v in feed.items() if k != "updated_at_utc"},
+                        sort_keys=True)
+    digest = hashlib.sha256(stable.encode()).hexdigest()[:16]
+    data = json.dumps(feed, indent=1).encode()
+    try:
+        (BASE_DIR / "whale_feed.json").write_bytes(data)
+    except OSError:
+        pass
+    meta = state.setdefault("_meta", {})
+    url = cfg.get("feed_url")
+    due = (digest != meta.get("feed_digest")
+           or time.time() - meta.get("feed_at", 0) >= cfg["feed_repost"] * 60)
+    if not url or not due:
+        return
+    try:
+        post_file(url, "whale_feed.json", data,
+                  content=f"whale feed {feed['day']} - {len(feed['picks'])} picks")
+        meta["feed_digest"], meta["feed_at"] = digest, int(time.time())
+        print("Whale feed updated.")
+    except RuntimeError as exc:
+        print(f"Whale feed failed to post - {exc}")
+
+
 def send_preview(webhook_url, cfg):
     """
     python tracker.py --preview
@@ -1627,6 +1886,11 @@ def main():
         "focus_z": setting("FOCUS_Z", FOCUS_Z, float),
         "official_min_plays": setting("OFFICIAL_MIN_PLAYS", OFFICIAL_MIN_PLAYS, int),
         "official_z": setting("OFFICIAL_Z", OFFICIAL_Z, float),
+        "bucket": setting("BUCKET", BUCKET, int),
+        "bucket_stack_weight": setting("BUCKET_STACK_WEIGHT", BUCKET_STACK_WEIGHT, float),
+        "feed_url": setting("WHALE_FEED_WEBHOOK_URL", WHALE_FEED_WEBHOOK_URL),
+        "feed_repost": setting("FEED_REPOST_MINUTES", FEED_REPOST_MINUTES, float),
+        "feed_top": setting("FEED_TOP_PICKS", FEED_TOP_PICKS, int),
         "streak_days": setting("STREAK_DAYS", STREAK_DAYS, float),
         "streak_min_plays": setting("STREAK_MIN_PLAYS", STREAK_MIN_PLAYS, int),
         "streak_min_roi": setting("STREAK_MIN_ROI", STREAK_MIN_ROI, float),
@@ -1687,6 +1951,10 @@ def main():
     except RuntimeError as exc:
         print(f"Report cards failed to post - {exc}")
 
+    # Whale bucket: every wallet's buys today (for the Discord bot).
+    if cfg["bucket"]:
+        update_bucket(state, cfg)
+
     # 🔵 Whale Model official picks: the best of this run's buys, all wallets.
     if cfg["official"]:
         picks = pick_officials(state, cfg)
@@ -1704,6 +1972,8 @@ def main():
 
     # Grade alerts whose games have settled; post the weekly scorecard.
     grade_alerts(state, wallets)
+    if cfg["bucket"]:
+        publish_feed(state, wallets, cfg)
     if scorecard_due(state, cfg):
         try:
             post_to_discord(webhook_url, embeds=[build_scorecard(state, wallets, cfg)])
