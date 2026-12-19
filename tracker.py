@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import time
@@ -683,6 +684,28 @@ def judge(profile, units, sport, cfg):
     return label, overall
 
 
+def play_label(title, outcome):
+    """Turn a Polymarket market + outcome into a plain sportsbook-style play.
+    -> {"text": "Warriors ML", "legs": [...]}  (legs only for parlays/combos)"""
+    title, outcome = (title or "").strip(), (outcome or "").strip()
+    low = outcome.lower()
+    legs = [x.strip() for x in re.split(r"\s+AND\s+", title) if x.strip()]
+    if len(legs) > 1:
+        return {"text": f"Parlay ({len(legs)} legs)", "legs": legs}
+    m = re.match(r"Spread:\s*(.+?)\s*\(([+-]?\d+(?:\.\d+)?)\)", title, re.I)
+    if m:
+        team, line = m.group(1), float(m.group(2))
+        if outcome and low != team.lower():          # the other team gets the opposite line
+            line = -line
+        return {"text": f"{outcome or team} {line:+g}", "legs": []}
+    m = re.search(r"O/U\s*(\d+(?:\.\d+)?)", title, re.I)
+    if m and low in ("over", "under"):
+        return {"text": f"{outcome} {m.group(1)}", "legs": []}
+    if outcome and low not in ("yes", "no") and ":" not in title and " vs" in title.lower():
+        return {"text": f"{outcome} ML", "legs": []}
+    return {"text": outcome or "?", "legs": []}
+
+
 def american_odds(price):
     """Polymarket price (0-1) -> sportsbook odds, e.g. 0.524 -> -110."""
     if not 0 < price < 1:
@@ -932,11 +955,16 @@ def build_alert(play, wallet, profile, cfg):
     title = (play.get("title") or "Unknown market")[:200]
 
     verb = "Sold" if side == "SELL" else "Play"
+    label = play_label(title, outcome)
     lines = []
     if stats_line:
         lines.append(stats_line)
-    lines.append(f"**{verb}: {outcome} {odds}**  (${play['usd']:,.0f} @ {price * 100:.0f}¢)")
-    lines.append(f"[{title}]({market_url})" if market_url else title)
+    lines.append(f"**{verb}: {label['text']}**  {odds}".rstrip())
+    lines.append(f"${play['usd']:,.0f} @ {price * 100:.0f}¢")
+    if label["legs"]:
+        lines.extend(f"· {leg}" for leg in label["legs"])
+    else:
+        lines.append(f"[{title}]({market_url})" if market_url else title)
     if cfg.get("novig_url") and side == "BUY":
         lines.append(f"🎯 [Bet on Novig]({cfg['novig_url']}) · search \"{outcome}\"")
 
@@ -1504,23 +1532,28 @@ def build_official(pick):
     market_url = f"https://polymarket.com/event/{slug}" if slug else None
     title = (play.get("title") or "Unknown market")[:200]
 
+    label = play_label(title, play.get("outcome"))
+    odds = american_odds(price)
+    head = label["text"] if label["legs"] else f"Play: {label['text']}"
+    lines = [f"**{head}**  {odds}".rstrip(), f"${play['usd']:,.0f} @ {price * 100:.0f}¢"]
+    if label["legs"]:
+        lines.extend(f"· {leg}" for leg in label["legs"])
+    else:
+        lines.append(f"[{title}]({market_url})" if market_url else title)
     who = f"**{name}**"
     if pick["units"] is not None:
         who += f" {pick['units']:.1f}u"
     if pick["stats"]:
         wins, losses, roi = pick["stats"]
         who += f" · {pick['label']} is {wins}-{losses} · {roi:+.0f}% ROI"
-    lines = [f"**Play: {play.get('outcome') or '?'} {american_odds(price)}**  "
-             f"(${play['usd']:,.0f} @ {price * 100:.0f}¢)",
-             who]
+    lines += ["", who]
     for o in pick["others"]:
-        size = f" ({o['units']}u)" if o.get("units") else ""
-        lines.append(f"+ **{o['name']}** also on it{size}")
-    lines.append(f"[{title}]({market_url})" if market_url else title)
+        size = f" {o['units']}u" if o.get("units") else ""
+        lines.append(f"**{o['name']}**{size} also on it")
     why = ("Proven edge at this bet size" if pick["why"] == "proven edge"
            else f"{len(pick['others']) + 1} of your wallets on the same side")
     return {
-        "title": "🔵 WHALE MODEL PICK",
+        "title": "WHALE MODEL PICK",
         "url": market_url or f"https://polymarket.com/profile/{wallet['address']}",
         "description": "\n".join(lines),
         "color": BLUE,
@@ -1698,6 +1731,7 @@ def build_feed(state, wallets, cfg):
                  else "C" if score >= cfg["play_min"] else "")
         picks.append({
             "market": side["title"], "side": side["outcome"], "sport": side["sport"],
+            "play": play_label(side["title"], side["outcome"]),
             "url": f"https://polymarket.com/event/{side['slug']}" if side["slug"] else "",
             "price_cents": round(price * 100), "odds": american_odds(price),
             "aligned": n, "edge_wallets": sum(1 for w in ws if w["kind"] in ("edge", "big")),
